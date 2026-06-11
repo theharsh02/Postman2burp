@@ -12,7 +12,7 @@ Postman2Burp is a Burp Suite Java extension that imports API specifications (Pos
 mvn clean package -DskipTests
 ```
 
-Output: `target/postmantoburp-1.2.jar` — a fat JAR bundling all dependencies via Maven Shade Plugin.
+Output: `target/postmantoburp-1.2.1.jar` — a fat JAR bundling all dependencies via Maven Shade Plugin.
 
 Requires JDK 17+ and Maven. There is no `mvnw` wrapper in this project.
 
