@@ -84,16 +84,23 @@ jobs:
             ## Postman2Burp ${{ steps.tag.outputs.TAG }}
 
             ### What's included
-            - `Postman2Burp.jar` — Fat JAR built with Java 17 & Maven Shade Plugin.
+            - `Postman2Burp.jar` — Fat JAR built with Java 17 & Maven Shade Plugin. Load directly into Burp Suite — no additional dependencies required.
 
             ### Installation
             1. Open Burp Suite → **Extensions** → **Add**
-            2. Select *Extension Type*: **Java**
-            3. Browse to `Postman2Burp.jar`
-            4. Click **Next** — the extension will load automatically.
+            2. Set *Extension Type* to **Java**
+            3. Browse to `Postman2Burp.jar` and click **Next**
+            4. A **Postman2Burp** tab appears in the top bar
 
-            ### Usage
-            Go to the **Import Postman Collection** tab, click the button, and select your `.json` Postman collection file.
+            ### Supported Import Formats
+            - **Postman Collections** (v2 / v2.1) — retains folder structure, all body modes, and `{{variables}}`
+            - **cURL commands** — paste any curl one-liner or multi-line command; supports `-sSL`, `-I`, `-F`, `--json`, `--oauth2-bearer`, `$'...'` quoting, and 50+ flags
+            - **OpenAPI v3** — import from a local `.json`/`.yaml` file or a live remote URL
+
+            ### Features
+            - Live **Environment Manager** — set `{{variable}}` values without re-importing; resolved at send-time
+            - One-click dispatch to **Repeater**, **Intruder**, or **Active Scanner**
+            - Right-click a folder to batch-send all requests to Repeater or Intruder
           files: dist/Postman2Burp.jar
           draft: false
           prerelease: false
