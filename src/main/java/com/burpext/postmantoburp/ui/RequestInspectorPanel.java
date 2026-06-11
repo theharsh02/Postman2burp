@@ -10,34 +10,59 @@ import burp.api.montoya.scanner.BuiltInAuditConfiguration;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Right panel — shows details of the selected request across 4 tabs:
- *   URL · Headers · Body · Auth
- * and has action buttons to dispatch to Burp tools.
+ * Right panel — shows the selected request across 3 tabs (Headers · Body · Auth)
+ * and dispatches it to Burp tools.
+ *
+ * Every field (method, URL, headers, body, auth) is editable. Edits are written
+ * back into the underlying {@link RequestItem} by {@link #syncFromUi()} — both
+ * when a request is sent and when the user navigates to another request — so the
+ * tweaks survive and are what Burp actually receives.
  */
 public class RequestInspectorPanel extends JPanel {
 
     private final MontoyaApi api;
     private final EnvironmentManager envManager;
 
-    // ─── URL bar ─────────────────────────────────────────────────────────────
-    private final JLabel  methodBadge  = new JLabel("───");
-    private final JTextField urlField  = new JTextField();
+    // ─── Shared styling ───────────────────────────────────────────────────────
+    private static final Font  MONO       = new Font("Monospaced", Font.PLAIN, 12);
+    private static final Font  MONO_BOLD  = new Font("Monospaced", Font.BOLD, 12);
+    private static final Font  SANS       = new Font("SansSerif",  Font.PLAIN, 12);
+    private static final Color FIELD_LINE = new Color(180, 180, 180);
+    private static final Color HINT_GRAY  = new Color(120, 120, 120);
+    private static final int   PAD        = 8;
 
-    // ─── Tab content ─────────────────────────────────────────────────────────
-    private final DefaultTableModel headersTableModel =
-            new DefaultTableModel(new String[]{"Header", "Value"}, 0) {
-                @Override public boolean isCellEditable(int r, int c) { return false; }
-            };
-    private final JTextArea bodyArea  = new JTextArea();
-    private final JTextArea authArea  = new JTextArea();
+    private static final String[] METHODS =
+            {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"};
+    private static final String[] AUTH_TYPES = {"none", "bearer", "basic"};
+
+    // ─── URL bar ─────────────────────────────────────────────────────────────
+    private final JComboBox<String> methodCombo = new JComboBox<>(METHODS);
+    private final JTextField        urlField    = new JTextField();
+
+    // ─── Headers tab ─────────────────────────────────────────────────────────
+    private final DefaultTableModel headersModel =
+            new DefaultTableModel(new String[]{"Header", "Value"}, 0);
+    private final JTable headersTable = new JTable(headersModel);
+
+    // ─── Body tab ────────────────────────────────────────────────────────────
+    private final JTextArea bodyArea = new JTextArea();
+
+    // ─── Auth tab ────────────────────────────────────────────────────────────
+    private final JComboBox<String> authTypeCombo  = new JComboBox<>(AUTH_TYPES);
+    private final JTextField        authValueField = new JTextField();
+    private final JLabel            authHint       = new JLabel();
+    private final JTextArea         authPreview    = new JTextArea();
 
     // ─── Status ──────────────────────────────────────────────────────────────
-    private final JLabel statusLabel  = new JLabel(" ");
+    private final JLabel statusLabel = new JLabel(" ");
 
     private RequestItem currentRequest;
 
@@ -67,73 +92,138 @@ public class RequestInspectorPanel extends JPanel {
 
     private JPanel buildUrlBar() {
         JPanel bar = new JPanel(new BorderLayout(6, 0));
-        bar.setBorder(new EmptyBorder(8, 10, 8, 10));
+        bar.setBorder(new EmptyBorder(PAD, 10, PAD, 10));
 
-        methodBadge.setFont(new Font("Monospaced", Font.BOLD, 12));
-        methodBadge.setOpaque(true);
-        methodBadge.setBorder(BorderFactory.createEmptyBorder(3, 8, 3, 8));
-        methodBadge.setBackground(Color.LIGHT_GRAY);
-        methodBadge.setForeground(Color.WHITE);
+        methodCombo.setFont(MONO_BOLD);
+        methodCombo.setEditable(true);            // allow uncommon verbs too
+        methodCombo.setPreferredSize(new Dimension(110, 28));
+        methodCombo.addActionListener(e -> recolorMethod());
 
-        urlField.setEditable(false);
         urlField.setFont(new Font("Monospaced", Font.PLAIN, 13));
+        urlField.setToolTipText("Editable — supports {{variables}} resolved at send-time");
         urlField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(180, 180, 180)),
-                BorderFactory.createEmptyBorder(3, 6, 3, 6)));
+                BorderFactory.createLineBorder(FIELD_LINE),
+                BorderFactory.createEmptyBorder(4, 6, 4, 6)));
 
-        bar.add(methodBadge, BorderLayout.WEST);
+        bar.add(methodCombo, BorderLayout.WEST);
         bar.add(urlField,    BorderLayout.CENTER);
         return bar;
     }
 
     private JTabbedPane buildTabPane() {
         JTabbedPane tabs = new JTabbedPane();
-        tabs.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        tabs.setFont(SANS);
+        tabs.addTab("Headers", buildHeadersTab());
+        tabs.addTab("Body",    buildBodyTab());
+        tabs.addTab("Auth",    buildAuthTab());
+        return tabs;
+    }
 
-        // Headers tab
-        JTable headersTable = new JTable(headersTableModel);
-        headersTable.setFont(new Font("Monospaced", Font.PLAIN, 12));
-        headersTable.setRowHeight(22);
+    /** Headers — an editable key/value table with Add / Remove controls. */
+    private JPanel buildHeadersTab() {
+        JPanel panel = tabPanel();
+
+        headersTable.setFont(MONO);
+        headersTable.setRowHeight(24);
+        headersTable.getTableHeader().setFont(SANS);
         headersTable.getColumnModel().getColumn(0).setPreferredWidth(200);
         headersTable.getColumnModel().getColumn(1).setPreferredWidth(400);
-        tabs.addTab("Headers", new JScrollPane(headersTable));
+        headersTable.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
+        panel.add(new JScrollPane(headersTable), BorderLayout.CENTER);
 
-        // Body tab
-        bodyArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
-        bodyArea.setEditable(false);
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        JButton add    = miniButton("＋ Add",    "Add a header row");
+        JButton remove = miniButton("－ Remove", "Delete the selected header");
+        add.addActionListener(e -> {
+            headersModel.addRow(new Object[]{"", ""});
+            int last = headersModel.getRowCount() - 1;
+            headersTable.editCellAt(last, 0);
+            headersTable.changeSelection(last, 0, false, false);
+            headersTable.requestFocusInWindow();
+        });
+        remove.addActionListener(e -> {
+            stopHeaderEdit();
+            int row = headersTable.getSelectedRow();
+            if (row >= 0) headersModel.removeRow(row);
+        });
+        actions.add(add);
+        actions.add(remove);
+        panel.add(actions, BorderLayout.SOUTH);
+        return panel;
+    }
+
+    /** Body — an editable monospace area. */
+    private JPanel buildBodyTab() {
+        JPanel panel = tabPanel();
+        bodyArea.setFont(MONO);
         bodyArea.setLineWrap(true);
         bodyArea.setWrapStyleWord(false);
-        tabs.addTab("Body", new JScrollPane(bodyArea));
+        bodyArea.setTabSize(2);
+        panel.add(new JScrollPane(bodyArea), BorderLayout.CENTER);
+        return panel;
+    }
 
-        // Auth tab
-        authArea.setFont(new Font("Monospaced", Font.PLAIN, 12));
-        authArea.setEditable(false);
-        authArea.setLineWrap(true);
-        tabs.addTab("Auth", new JScrollPane(authArea));
+    /** Auth — a compact form plus a live preview of the header that will be sent. */
+    private JPanel buildAuthTab() {
+        JPanel panel = tabPanel();
 
-        return tabs;
+        JPanel form = new JPanel(new GridBagLayout());
+        GridBagConstraints c = new GridBagConstraints();
+        c.insets = new Insets(4, 4, 4, 4);
+        c.anchor = GridBagConstraints.WEST;
+
+        authTypeCombo.setFont(SANS);
+        authValueField.setFont(MONO);
+        authValueField.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(FIELD_LINE),
+                BorderFactory.createEmptyBorder(3, 6, 3, 6)));
+        authHint.setFont(new Font("SansSerif", Font.ITALIC, 11));
+        authHint.setForeground(HINT_GRAY);
+
+        c.gridx = 0; c.gridy = 0;
+        form.add(label("Type"), c);
+        c.gridx = 1; c.fill = GridBagConstraints.HORIZONTAL; c.weightx = 1;
+        form.add(authTypeCombo, c);
+
+        c.gridx = 0; c.gridy = 1; c.fill = GridBagConstraints.NONE; c.weightx = 0;
+        form.add(label("Value"), c);
+        c.gridx = 1; c.fill = GridBagConstraints.HORIZONTAL; c.weightx = 1;
+        form.add(authValueField, c);
+
+        c.gridx = 1; c.gridy = 2;
+        form.add(authHint, c);
+
+        panel.add(form, BorderLayout.NORTH);
+
+        authPreview.setFont(MONO);
+        authPreview.setEditable(false);
+        authPreview.setLineWrap(true);
+        authPreview.setBackground(new Color(247, 247, 247));
+        authPreview.setBorder(BorderFactory.createTitledBorder("Will be sent as"));
+        panel.add(authPreview, BorderLayout.CENTER);
+
+        authTypeCombo.addActionListener(e -> updateAuthUi());
+        authValueField.getDocument().addDocumentListener(simpleListener(this::updateAuthPreview));
+        return panel;
     }
 
     private JPanel buildActionBar() {
         JPanel outer = new JPanel(new BorderLayout());
-        outer.setBorder(new EmptyBorder(0, 0, 0, 0));
+        outer.setBorder(new EmptyBorder(4, 0, 4, 0));
 
-        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 6));
-
-        JButton toRepeater = styledButton("▶  Send to Repeater",  new Color(73,  204, 144));
-        JButton toIntruder = styledButton("⚡  Send to Intruder",  new Color(252, 161, 48));
-        JButton toScanner  = styledButton("🔍  Active Scan",       new Color(97,  175, 254));
-
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        JButton toRepeater = styledButton("▶  Send to Repeater", new Color(73,  204, 144));
+        JButton toIntruder = styledButton("⚡  Send to Intruder", new Color(252, 161, 48));
+        JButton toScanner  = styledButton("🔍  Active Scan",      new Color(97,  175, 254));
         toRepeater.addActionListener(e -> sendActive(BurpTool.REPEATER));
         toIntruder.addActionListener(e -> sendActive(BurpTool.INTRUDER));
         toScanner .addActionListener(e -> sendActive(BurpTool.SCANNER));
-
         buttons.add(toRepeater);
         buttons.add(toIntruder);
         buttons.add(toScanner);
 
         statusLabel.setFont(new Font("SansSerif", Font.ITALIC, 11));
-        statusLabel.setForeground(new Color(120, 120, 120));
+        statusLabel.setForeground(HINT_GRAY);
         statusLabel.setBorder(new EmptyBorder(0, 10, 0, 0));
 
         outer.add(buttons, BorderLayout.WEST);
@@ -145,18 +235,23 @@ public class RequestInspectorPanel extends JPanel {
 
     /** Called by CollectionTreePanel when the user clicks a request node. */
     public void populate(RequestItem item) {
+        // Persist any edits made to the previously shown request before switching.
+        syncFromUi();
         this.currentRequest = item;
 
-        // URL bar
+        // Method (add uncommon verbs to the list so they remain selectable)
         String method = item.getMethod();
-        methodBadge.setText(method);
-        methodBadge.setBackground(METHOD_COLORS.getOrDefault(method, Color.GRAY));
-        urlField.setText(item.getFullUrl());
+        if (!comboContains(methodCombo, method)) methodCombo.addItem(method);
+        methodCombo.setSelectedItem(method);
+        recolorMethod();
 
-        // Headers table
-        headersTableModel.setRowCount(0);
+        urlField.setText(item.getFullUrl());
+        urlField.setCaretPosition(0);
+
+        // Headers
+        headersModel.setRowCount(0);
         for (Map.Entry<String, String> h : item.getHeaders().entrySet()) {
-            headersTableModel.addRow(new Object[]{h.getKey(), h.getValue()});
+            headersModel.addRow(new Object[]{h.getKey(), h.getValue()});
         }
 
         // Body
@@ -164,32 +259,131 @@ public class RequestInspectorPanel extends JPanel {
         bodyArea.setCaretPosition(0);
 
         // Auth
-        String authType = item.getAuthType();
-        if ("bearer".equalsIgnoreCase(authType)) {
-            authArea.setText("Type:  Bearer\nToken: " + item.getAuthValue());
-        } else if ("basic".equalsIgnoreCase(authType)) {
-            authArea.setText("Type:   Basic Auth\nBase64: " + item.getAuthValue());
-        } else {
-            authArea.setText("No auth configured.");
-        }
-        authArea.setCaretPosition(0);
+        String authType = item.getAuthType() != null ? item.getAuthType().toLowerCase() : "none";
+        if (!comboContains(authTypeCombo, authType)) authType = "none";
+        authTypeCombo.setSelectedItem(authType);
+        authValueField.setText(item.getAuthValue());
+        updateAuthUi();
 
+        setFieldsEnabled(true);
         statusLabel.setText(" ");
     }
 
     private void showEmpty() {
-        methodBadge.setText("───");
-        methodBadge.setBackground(Color.LIGHT_GRAY);
-        urlField.setText("Select a request from the collection tree");
-        headersTableModel.setRowCount(0);
+        currentRequest = null;
+        methodCombo.setSelectedItem("GET");
+        recolorMethod();
+        urlField.setText("");
+        headersModel.setRowCount(0);
         bodyArea.setText("");
-        authArea.setText("");
+        authTypeCombo.setSelectedItem("none");
+        authValueField.setText("");
+        updateAuthUi();
+        statusLabel.setText("Select a request from the collection tree.");
+        setFieldsEnabled(false);
+    }
+
+    private void setFieldsEnabled(boolean on) {
+        methodCombo.setEnabled(on);
+        urlField.setEnabled(on);
+        headersTable.setEnabled(on);
+        bodyArea.setEnabled(on);
+        authTypeCombo.setEnabled(on);
+        authValueField.setEnabled(on && !"none".equals(authTypeCombo.getSelectedItem()));
+    }
+
+    // ─── UI → model sync ───────────────────────────────────────────────────────
+
+    /** Writes the current editable field values back into {@link #currentRequest}. */
+    private void syncFromUi() {
+        if (currentRequest == null) return;
+        stopHeaderEdit();
+
+        currentRequest.setMethod(String.valueOf(methodCombo.getSelectedItem()));
+        applyUrl(urlField.getText().trim());
+
+        LinkedHashMap<String, String> headers = new LinkedHashMap<>();
+        for (int r = 0; r < headersModel.getRowCount(); r++) {
+            Object k = headersModel.getValueAt(r, 0);
+            Object v = headersModel.getValueAt(r, 1);
+            String key = k == null ? "" : k.toString().trim();
+            if (!key.isEmpty()) headers.put(key, v == null ? "" : v.toString());
+        }
+        currentRequest.setHeaders(headers);
+
+        currentRequest.setBody(bodyArea.getText());
+        currentRequest.setAuthType(String.valueOf(authTypeCombo.getSelectedItem()));
+        currentRequest.setAuthValue(authValueField.getText());
+    }
+
+    /**
+     * Splits an edited URL string back into protocol / host / port / path on the
+     * RequestItem. Intentionally tolerant of {{variables}} (which would break a
+     * strict URI parse) — the double-protocol fix in buildHttpRequest() cleans up
+     * the rest at send-time.
+     */
+    private void applyUrl(String url) {
+        if (url.isEmpty()) return;
+        String scheme = "https";
+        String rest   = url;
+        int schemeIdx = url.indexOf("://");
+        if (schemeIdx >= 0) {
+            scheme = url.substring(0, schemeIdx);
+            rest   = url.substring(schemeIdx + 3);
+        }
+        int slash = rest.indexOf('/');
+        String authority = slash >= 0 ? rest.substring(0, slash) : rest;
+        String path      = slash >= 0 ? rest.substring(slash)    : "/";
+
+        String host = authority;
+        int    port = "http".equalsIgnoreCase(scheme) ? 80 : 443;
+        int colon = authority.lastIndexOf(':');
+        if (colon >= 0) {
+            try {
+                port = Integer.parseInt(authority.substring(colon + 1).trim());
+                host = authority.substring(0, colon);
+            } catch (NumberFormatException ignored) { /* keep authority as host */ }
+        }
+
+        currentRequest.setProtocol(scheme);
+        currentRequest.setHost(host);
+        currentRequest.setPort(port);
+        currentRequest.setPath(path);
+    }
+
+    // ─── Auth helpers ──────────────────────────────────────────────────────────
+
+    private void updateAuthUi() {
+        String type = String.valueOf(authTypeCombo.getSelectedItem());
+        boolean none = "none".equals(type);
+        authValueField.setEnabled(!none);
+        switch (type) {
+            case "bearer" -> authHint.setText("Token only — \"Bearer \" is added automatically.");
+            case "basic"  -> authHint.setText("Base64 of user:pass — \"Basic \" is added automatically.");
+            default        -> authHint.setText("No Authorization header will be sent.");
+        }
+        updateAuthPreview();
+    }
+
+    private void updateAuthPreview() {
+        String type = String.valueOf(authTypeCombo.getSelectedItem());
+        String val  = authValueField.getText().trim();
+        switch (type) {
+            case "bearer" -> authPreview.setText(val.isEmpty() ? "Authorization: Bearer …" : "Authorization: Bearer " + val);
+            case "basic"  -> authPreview.setText(val.isEmpty() ? "Authorization: Basic …"  : "Authorization: Basic " + val);
+            default        -> authPreview.setText("(none)");
+        }
+        authPreview.setCaretPosition(0);
     }
 
     // ─── Send actions ─────────────────────────────────────────────────────────
 
     public void sendActive(BurpTool tool) {
-        if (currentRequest == null) return;
+        if (currentRequest == null) {
+            statusLabel.setText("Select a request first.");
+            return;
+        }
+        syncFromUi();
         sendRequest(currentRequest, tool);
     }
 
@@ -327,6 +521,56 @@ public class RequestInspectorPanel extends JPanel {
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────
+
+    /** A tab content panel with uniform padding and layout. */
+    private JPanel tabPanel() {
+        JPanel p = new JPanel(new BorderLayout(0, PAD));
+        p.setBorder(new EmptyBorder(PAD, PAD, PAD, PAD));
+        return p;
+    }
+
+    private JLabel label(String text) {
+        JLabel l = new JLabel(text);
+        l.setFont(SANS);
+        return l;
+    }
+
+    private void recolorMethod() {
+        Object sel = methodCombo.getSelectedItem();
+        Color c = METHOD_COLORS.getOrDefault(sel == null ? "" : sel.toString().toUpperCase(), Color.GRAY);
+        methodCombo.setForeground(c);
+        Component editor = methodCombo.getEditor().getEditorComponent();
+        if (editor instanceof JComponent jc) jc.setForeground(c);
+    }
+
+    private void stopHeaderEdit() {
+        if (headersTable.isEditing()) headersTable.getCellEditor().stopCellEditing();
+    }
+
+    private static boolean comboContains(JComboBox<String> combo, String value) {
+        if (value == null) return false;
+        for (int i = 0; i < combo.getItemCount(); i++) {
+            if (value.equals(combo.getItemAt(i))) return true;
+        }
+        return false;
+    }
+
+    private static DocumentListener simpleListener(Runnable r) {
+        return new DocumentListener() {
+            public void insertUpdate(DocumentEvent e)  { r.run(); }
+            public void removeUpdate(DocumentEvent e)  { r.run(); }
+            public void changedUpdate(DocumentEvent e) { r.run(); }
+        };
+    }
+
+    private JButton miniButton(String text, String tooltip) {
+        JButton b = new JButton(text);
+        b.setToolTipText(tooltip);
+        b.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        b.setFocusPainted(false);
+        b.setMargin(new Insets(2, 8, 2, 8));
+        return b;
+    }
 
     private JButton styledButton(String text, Color color) {
         JButton b = new JButton(text);
