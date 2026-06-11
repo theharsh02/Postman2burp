@@ -1,5 +1,6 @@
 package com.burpext.postmantoburp.ui;
 
+import com.burpext.postmantoburp.logic.CurlExporter;
 import com.burpext.postmantoburp.logic.EnvironmentManager;
 import com.burpext.postmantoburp.model.CollectionNode;
 import com.burpext.postmantoburp.model.RequestItem;
@@ -88,7 +89,8 @@ public class CollectionTreePanel extends JPanel {
         });
 
         JScrollPane scroll = new JScrollPane(tree);
-        scroll.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, new Color(200, 200, 200)));
+        Color sep = UIManager.getColor("Separator.foreground");
+        scroll.setBorder(BorderFactory.createMatteBorder(0, 0, 0, 1, sep != null ? sep : new Color(200, 200, 200)));
         add(scroll, BorderLayout.CENTER);
 
         // Toolbar
@@ -152,21 +154,21 @@ public class CollectionTreePanel extends JPanel {
                 JMenuItem toRepeater = new JMenuItem("▶  Send to Repeater");
                 JMenuItem toIntruder = new JMenuItem("⚡  Send to Intruder");
                 JMenuItem toScanner  = new JMenuItem("🔍  Active Scan");
+                JMenuItem copyCurl   = new JMenuItem("⧉  Copy as cURL");
                 JMenuItem copyUrl    = new JMenuItem("📋  Copy URL");
 
                 RequestItem item = cn.getRequestItem();
                 toRepeater.addActionListener(ae -> inspector.sendRequest(item, RequestInspectorPanel.BurpTool.REPEATER));
                 toIntruder.addActionListener(ae -> inspector.sendRequest(item, RequestInspectorPanel.BurpTool.INTRUDER));
                 toScanner .addActionListener(ae -> inspector.sendRequest(item, RequestInspectorPanel.BurpTool.SCANNER));
-                copyUrl.addActionListener(ae -> {
-                    String url = envManager.resolve(item.getFullUrl());
-                    Toolkit.getDefaultToolkit().getSystemClipboard()
-                            .setContents(new java.awt.datatransfer.StringSelection(url), null);
-                });
+                copyCurl.addActionListener(ae -> copyToClipboard(
+                        CurlExporter.export(item, CurlExporter.Flavor.BASH)));
+                copyUrl.addActionListener(ae -> copyToClipboard(envManager.resolve(item.getFullUrl())));
                 menu.add(toRepeater);
                 menu.add(toIntruder);
                 menu.add(toScanner);
                 menu.addSeparator();
+                menu.add(copyCurl);
                 menu.add(copyUrl);
             }
         }
@@ -288,7 +290,7 @@ public class CollectionTreePanel extends JPanel {
                 // ── Folder row — use the default JLabel ("this") ──────────────
                 setText((expanded ? "▼  " : "▶  ") + cn.getDisplayName());
                 setFont(new Font("SansSerif", Font.BOLD, 12));
-                setForeground(selected ? Color.WHITE : new Color(40, 40, 40));
+                // super already set the correct theme foreground — do not override
                 return this;
             }
 
@@ -303,7 +305,7 @@ public class CollectionTreePanel extends JPanel {
             badgeLabel.setForeground(color);
 
             nameLabel.setText(cn.getDisplayName());
-            nameLabel.setForeground(selected ? Color.WHITE : new Color(30, 30, 30));
+            nameLabel.setForeground(getForeground()); // correct color already set by super
 
             // Mirror selection background from the default renderer
             Color bg = selected ? getBackgroundSelectionColor() : getBackgroundNonSelectionColor();
@@ -314,6 +316,11 @@ public class CollectionTreePanel extends JPanel {
     }
 
     // ─── Utilities ────────────────────────────────────────────────────────────
+
+    private void copyToClipboard(String text) {
+        Toolkit.getDefaultToolkit().getSystemClipboard()
+                .setContents(new java.awt.datatransfer.StringSelection(text), null);
+    }
 
     private JButton smallButton(String text, String tooltip) {
         JButton b = new JButton(text);

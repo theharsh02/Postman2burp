@@ -1,5 +1,6 @@
 package com.burpext.postmantoburp.ui;
 
+import com.burpext.postmantoburp.logic.CurlExporter;
 import com.burpext.postmantoburp.logic.EnvironmentManager;
 import com.burpext.postmantoburp.model.RequestItem;
 import burp.api.montoya.MontoyaApi;
@@ -7,13 +8,16 @@ import burp.api.montoya.http.HttpService;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.scanner.AuditConfiguration;
 import burp.api.montoya.scanner.BuiltInAuditConfiguration;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.awt.datatransfer.StringSelection;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -35,13 +39,13 @@ public class RequestInspectorPanel extends JPanel {
     private static final Font  MONO       = new Font("Monospaced", Font.PLAIN, 12);
     private static final Font  MONO_BOLD  = new Font("Monospaced", Font.BOLD, 12);
     private static final Font  SANS       = new Font("SansSerif",  Font.PLAIN, 12);
-    private static final Color FIELD_LINE = new Color(180, 180, 180);
-    private static final Color HINT_GRAY  = new Color(120, 120, 120);
     private static final int   PAD        = 8;
 
     private static final String[] METHODS =
             {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"};
     private static final String[] AUTH_TYPES = {"none", "bearer", "basic"};
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     // ─── URL bar ─────────────────────────────────────────────────────────────
     private final JComboBox<String> methodCombo = new JComboBox<>(METHODS);
@@ -95,15 +99,19 @@ public class RequestInspectorPanel extends JPanel {
         bar.setBorder(new EmptyBorder(PAD, 10, PAD, 10));
 
         methodCombo.setFont(MONO_BOLD);
-        methodCombo.setEditable(true);            // allow uncommon verbs too
-        methodCombo.setPreferredSize(new Dimension(110, 28));
-        methodCombo.addActionListener(e -> recolorMethod());
+        methodCombo.setEditable(true);                       // type uncommon verbs (PROPFIND, …)
+        methodCombo.setPreferredSize(new Dimension(120, 28));
+        methodCombo.setRenderer(new MethodCellRenderer());   // colors the popup rows
+        Component methodEditor = methodCombo.getEditor().getEditorComponent();
+        if (methodEditor instanceof JTextField mtf) mtf.setFont(MONO_BOLD);
+        methodCombo.addActionListener(e -> colorMethodEditor());
+        if (methodEditor instanceof JTextField mtf) {
+            mtf.getDocument().addDocumentListener(simpleListener(this::colorMethodEditor));
+        }
 
         urlField.setFont(new Font("Monospaced", Font.PLAIN, 13));
         urlField.setToolTipText("Editable — supports {{variables}} resolved at send-time");
-        urlField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(FIELD_LINE),
-                BorderFactory.createEmptyBorder(4, 6, 4, 6)));
+        urlField.setMargin(new Insets(4, 6, 4, 6));
 
         bar.add(methodCombo, BorderLayout.WEST);
         bar.add(urlField,    BorderLayout.CENTER);
@@ -126,8 +134,12 @@ public class RequestInspectorPanel extends JPanel {
         headersTable.setFont(MONO);
         headersTable.setRowHeight(24);
         headersTable.getTableHeader().setFont(SANS);
-        headersTable.getColumnModel().getColumn(0).setPreferredWidth(200);
-        headersTable.getColumnModel().getColumn(1).setPreferredWidth(400);
+        headersTable.getTableHeader().setReorderingAllowed(false);
+        headersTable.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);  // drag-resizable columns
+        headersTable.setShowGrid(false);
+        headersTable.getColumnModel().getColumn(0).setPreferredWidth(220);
+        headersTable.getColumnModel().getColumn(1).setPreferredWidth(420);
+        headersTable.setDefaultRenderer(Object.class, new StripeRenderer());
         headersTable.putClientProperty("terminateEditOnFocusLost", Boolean.TRUE);
         panel.add(new JScrollPane(headersTable), BorderLayout.CENTER);
 
@@ -152,7 +164,7 @@ public class RequestInspectorPanel extends JPanel {
         return panel;
     }
 
-    /** Body — an editable monospace area. */
+    /** Body — an editable monospace area with JSON format/minify helpers. */
     private JPanel buildBodyTab() {
         JPanel panel = tabPanel();
         bodyArea.setFont(MONO);
@@ -160,6 +172,15 @@ public class RequestInspectorPanel extends JPanel {
         bodyArea.setWrapStyleWord(false);
         bodyArea.setTabSize(2);
         panel.add(new JScrollPane(bodyArea), BorderLayout.CENTER);
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
+        JButton format = miniButton("{ }  Format", "Pretty-print the JSON body");
+        JButton minify = miniButton("Minify",       "Collapse the JSON body to one line");
+        format.addActionListener(e -> bodyArea.setText(prettyJson(bodyArea.getText())));
+        minify.addActionListener(e -> bodyArea.setText(minifyJson(bodyArea.getText())));
+        actions.add(format);
+        actions.add(minify);
+        panel.add(actions, BorderLayout.SOUTH);
         return panel;
     }
 
@@ -174,11 +195,9 @@ public class RequestInspectorPanel extends JPanel {
 
         authTypeCombo.setFont(SANS);
         authValueField.setFont(MONO);
-        authValueField.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(FIELD_LINE),
-                BorderFactory.createEmptyBorder(3, 6, 3, 6)));
+        authValueField.setMargin(new Insets(3, 6, 3, 6));
         authHint.setFont(new Font("SansSerif", Font.ITALIC, 11));
-        authHint.setForeground(HINT_GRAY);
+        authHint.setForeground(dimColor());
 
         c.gridx = 0; c.gridy = 0;
         form.add(label("Type"), c);
@@ -198,7 +217,8 @@ public class RequestInspectorPanel extends JPanel {
         authPreview.setFont(MONO);
         authPreview.setEditable(false);
         authPreview.setLineWrap(true);
-        authPreview.setBackground(new Color(247, 247, 247));
+        // No hardcoded background — follow the active Look & Feel (Burp's dark theme).
+        authPreview.setOpaque(false);
         authPreview.setBorder(BorderFactory.createTitledBorder("Will be sent as"));
         panel.add(authPreview, BorderLayout.CENTER);
 
@@ -215,15 +235,18 @@ public class RequestInspectorPanel extends JPanel {
         JButton toRepeater = styledButton("▶  Send to Repeater", new Color(73,  204, 144));
         JButton toIntruder = styledButton("⚡  Send to Intruder", new Color(252, 161, 48));
         JButton toScanner  = styledButton("🔍  Active Scan",      new Color(97,  175, 254));
+        JButton copyBtn    = styledButton("⧉  Copy ▾",           null);
         toRepeater.addActionListener(e -> sendActive(BurpTool.REPEATER));
         toIntruder.addActionListener(e -> sendActive(BurpTool.INTRUDER));
         toScanner .addActionListener(e -> sendActive(BurpTool.SCANNER));
+        copyBtn.addActionListener(e -> showCopyMenu(copyBtn));
         buttons.add(toRepeater);
         buttons.add(toIntruder);
         buttons.add(toScanner);
+        buttons.add(copyBtn);
 
         statusLabel.setFont(new Font("SansSerif", Font.ITALIC, 11));
-        statusLabel.setForeground(HINT_GRAY);
+        statusLabel.setForeground(dimColor());
         statusLabel.setBorder(new EmptyBorder(0, 10, 0, 0));
 
         outer.add(buttons, BorderLayout.WEST);
@@ -243,7 +266,7 @@ public class RequestInspectorPanel extends JPanel {
         String method = item.getMethod();
         if (!comboContains(methodCombo, method)) methodCombo.addItem(method);
         methodCombo.setSelectedItem(method);
-        recolorMethod();
+        colorMethodEditor();
 
         urlField.setText(item.getFullUrl());
         urlField.setCaretPosition(0);
@@ -254,8 +277,8 @@ public class RequestInspectorPanel extends JPanel {
             headersModel.addRow(new Object[]{h.getKey(), h.getValue()});
         }
 
-        // Body
-        bodyArea.setText(item.getBody() != null ? item.getBody() : "");
+        // Body — auto pretty-print JSON so imported one-line bodies are readable
+        bodyArea.setText(prettyJson(item.getBody()));
         bodyArea.setCaretPosition(0);
 
         // Auth
@@ -272,7 +295,7 @@ public class RequestInspectorPanel extends JPanel {
     private void showEmpty() {
         currentRequest = null;
         methodCombo.setSelectedItem("GET");
-        recolorMethod();
+        colorMethodEditor();
         urlField.setText("");
         headersModel.setRowCount(0);
         bodyArea.setText("");
@@ -299,7 +322,7 @@ public class RequestInspectorPanel extends JPanel {
         if (currentRequest == null) return;
         stopHeaderEdit();
 
-        currentRequest.setMethod(String.valueOf(methodCombo.getSelectedItem()));
+        currentRequest.setMethod(currentMethod());
         applyUrl(urlField.getText().trim());
 
         LinkedHashMap<String, String> headers = new LinkedHashMap<>();
@@ -535,16 +558,110 @@ public class RequestInspectorPanel extends JPanel {
         return l;
     }
 
-    private void recolorMethod() {
-        Object sel = methodCombo.getSelectedItem();
-        Color c = METHOD_COLORS.getOrDefault(sel == null ? "" : sel.toString().toUpperCase(), Color.GRAY);
-        methodCombo.setForeground(c);
-        Component editor = methodCombo.getEditor().getEditorComponent();
-        if (editor instanceof JComponent jc) jc.setForeground(c);
+    /** Colors each method (GET/POST/…) by METHOD_COLORS in the combo box and its popup. */
+    private static class MethodCellRenderer extends DefaultListCellRenderer {
+        @Override
+        public Component getListCellRendererComponent(JList<?> list, Object value, int index,
+                                                      boolean isSelected, boolean cellHasFocus) {
+            super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+            setFont(MONO_BOLD);
+            // Color only the closed box / unhighlighted rows; keep default on the
+            // highlighted popup row so the text stays readable on the selection bar.
+            if (!isSelected || index == -1) {
+                Color c = METHOD_COLORS.get(value == null ? "" : value.toString().toUpperCase());
+                if (c != null) setForeground(c);
+            }
+            return this;
+        }
+    }
+
+    /** Colors the editable method box's text field to match the current verb. */
+    private void colorMethodEditor() {
+        Component ed = methodCombo.getEditor().getEditorComponent();
+        if (ed instanceof JTextField tf) {
+            Color c = METHOD_COLORS.getOrDefault(tf.getText().trim().toUpperCase(), Color.GRAY);
+            tf.setForeground(c);
+        }
+    }
+
+    /** Current verb from the editable method box (live editor text, not the stale selection). */
+    private String currentMethod() {
+        Component ed = methodCombo.getEditor().getEditorComponent();
+        String m = (ed instanceof JTextField tf)
+                ? tf.getText().trim()
+                : String.valueOf(methodCombo.getSelectedItem()).trim();
+        return m.isEmpty() ? "GET" : m;
+    }
+
+    /** Pretty-prints JSON; returns the input unchanged if it isn't valid JSON. */
+    private String prettyJson(String s) {
+        if (s == null || s.isBlank()) return s == null ? "" : s;
+        try {
+            Object o = JSON.readValue(s, Object.class);
+            return JSON.writerWithDefaultPrettyPrinter().writeValueAsString(o);
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    /** Collapses JSON onto one line; returns the input unchanged if it isn't valid JSON. */
+    private String minifyJson(String s) {
+        if (s == null || s.isBlank()) return s == null ? "" : s;
+        try {
+            Object o = JSON.readValue(s, Object.class);
+            return JSON.writeValueAsString(o);
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    /** A subtle theme-aware shade for striped table rows (lighter on dark, darker on light). */
+    private static Color stripe(Color base) {
+        int avg = (base.getRed() + base.getGreen() + base.getBlue()) / 3;
+        int d   = avg < 128 ? 18 : -12;
+        return new Color(clamp(base.getRed() + d), clamp(base.getGreen() + d), clamp(base.getBlue() + d));
+    }
+
+    private static int clamp(int v) { return Math.max(0, Math.min(255, v)); }
+
+    private void copyToClipboard(String text, String what) {
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+        statusLabel.setText("✔ Copied " + what + " to clipboard");
+    }
+
+    private void showCopyMenu(Component anchor) {
+        if (currentRequest == null) { statusLabel.setText("Select a request first."); return; }
+        syncFromUi();
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem bash = new JMenuItem("Copy as cURL (bash)");
+        JMenuItem cmd  = new JMenuItem("Copy as cURL (Windows cmd)");
+        JMenuItem url  = new JMenuItem("Copy URL");
+        bash.addActionListener(a -> copyToClipboard(CurlExporter.export(currentRequest, CurlExporter.Flavor.BASH), "cURL (bash)"));
+        cmd .addActionListener(a -> copyToClipboard(CurlExporter.export(currentRequest, CurlExporter.Flavor.CMD),  "cURL (cmd)"));
+        url .addActionListener(a -> copyToClipboard(currentRequest.getFullUrl(), "URL"));
+        menu.add(bash);
+        menu.add(cmd);
+        menu.addSeparator();
+        menu.add(url);
+        menu.show(anchor, 0, -menu.getPreferredSize().height);   // pop above the button
     }
 
     private void stopHeaderEdit() {
         if (headersTable.isEditing()) headersTable.getCellEditor().stopCellEditing();
+    }
+
+    /** Editable key/value table renderer with theme-aware row striping. */
+    private static class StripeRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable t, Object value, boolean isSelected,
+                                                       boolean hasFocus, int row, int col) {
+            super.getTableCellRendererComponent(t, value, isSelected, hasFocus, row, col);
+            if (!isSelected) {
+                Color base = t.getBackground();
+                setBackground(row % 2 == 0 ? base : stripe(base));
+            }
+            return this;
+        }
     }
 
     private static boolean comboContains(JComboBox<String> combo, String value) {
@@ -575,9 +692,15 @@ public class RequestInspectorPanel extends JPanel {
     private JButton styledButton(String text, Color color) {
         JButton b = new JButton(text);
         b.setFont(new Font("SansSerif", Font.BOLD, 12));
-        b.setForeground(color);
+        if (color != null) b.setForeground(color);
         b.setFocusPainted(false);
         return b;
+    }
+
+    /** Returns the LaF's secondary/hint text color — adapts to Burp's dark or light theme. */
+    private static Color dimColor() {
+        Color c = UIManager.getColor("Label.disabledForeground");
+        return c != null ? c : new Color(120, 120, 120);
     }
 
     public enum BurpTool { REPEATER, INTRUDER, SCANNER }

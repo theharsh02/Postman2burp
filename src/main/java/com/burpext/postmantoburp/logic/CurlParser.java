@@ -411,23 +411,80 @@ public class CurlParser {
 
     // ─── URL parsing ──────────────────────────────────────────────────────────
 
+    /**
+     * Splits a URL token into protocol / host / port / path on the RequestItem.
+     *
+     * A strict {@link URI} parse is attempted first (it handles ports, IPv6, and
+     * query strings precisely). If that fails — which it does for any token with a
+     * space in the authority or a {{variable}} host (both illegal URI characters) —
+     * we fall back to a tolerant manual split instead of dumping the whole raw
+     * string into the host. The old catch-all {@code req.setHost(raw)} caused the
+     * "https://https:// /path" corruption: an unparseable authority put the scheme
+     * and path into the host, and getFullUrl() then prepended the scheme again.
+     */
     private void applyUrl(String raw, RequestItem req) {
-        try {
-            if (!raw.toLowerCase().startsWith("http://") && !raw.toLowerCase().startsWith("https://")) {
-                raw = "https://" + raw;
-            }
-            URI uri   = URI.create(raw);
-            String scheme = uri.getScheme() != null ? uri.getScheme() : "https";
-            req.setProtocol(scheme);
-            req.setHost(uri.getHost());
-            int port  = uri.getPort();
-            req.setPort(port == -1 ? ("https".equals(scheme) ? 443 : 80) : port);
-            String path  = uri.getPath();
-            String query = uri.getQuery();
-            req.setPath((path == null || path.isEmpty()) ? "/" : path + (query != null ? "?" + query : ""));
-        } catch (Exception e) {
-            req.setHost(raw);
+        if (raw == null) return;
+        raw = raw.trim();
+        if (raw.isEmpty()) return;
+
+        // Separate an explicit scheme ("https://…") from the remainder.
+        String scheme = null;
+        String rest   = raw;
+        int schemeIdx = raw.indexOf("://");
+        if (schemeIdx >= 0) {
+            scheme = raw.substring(0, schemeIdx).trim();
+            rest   = raw.substring(schemeIdx + 3);
         }
+
+        // Preferred path: a clean URI parse with a real host.
+        if (scheme != null) {
+            try {
+                URI uri = URI.create(scheme + "://" + rest);
+                if (uri.getHost() != null && !uri.getHost().isEmpty()) {
+                    req.setProtocol(scheme);
+                    req.setHost(uri.getHost());
+                    int port = uri.getPort();
+                    req.setPort(port == -1 ? ("https".equalsIgnoreCase(scheme) ? 443 : 80) : port);
+                    String path  = uri.getRawPath();
+                    String query = uri.getRawQuery();
+                    req.setPath((path == null || path.isEmpty()) ? "/" : path + (query != null ? "?" + query : ""));
+                    return;
+                }
+            } catch (Exception ignored) {
+                // fall through to the tolerant manual split below
+            }
+        }
+
+        // Tolerant fallback: never let the scheme/path leak into the host.
+        if (scheme == null) scheme = "https";
+        rest = rest.stripLeading();                 // " /path" (blank host) → "/path"
+
+        String authority;
+        String path;
+        if (rest.startsWith("/")) {                 // authority omitted — path only
+            authority = "";
+            path      = rest;
+        } else {
+            int slash = rest.indexOf('/');
+            authority = slash >= 0 ? rest.substring(0, slash) : rest;
+            path      = slash >= 0 ? rest.substring(slash)    : "/";
+        }
+        authority = authority.trim();
+
+        String host = authority;
+        int    port = "http".equalsIgnoreCase(scheme) ? 80 : 443;
+        int colon = authority.lastIndexOf(':');
+        if (colon >= 0) {
+            try {
+                port = Integer.parseInt(authority.substring(colon + 1).trim());
+                host = authority.substring(0, colon);
+            } catch (NumberFormatException ignored) { /* keep full authority as host */ }
+        }
+
+        req.setProtocol(scheme);
+        req.setHost(host);                          // may be "" — surfaced for the user to fill in
+        req.setPort(port);
+        req.setPath(path.isEmpty() ? "/" : path);
     }
 
     // ─── Header parsing ───────────────────────────────────────────────────────
